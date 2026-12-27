@@ -255,7 +255,7 @@ class SubscriptionPlan {
   final String subscriptionType;
 
   String get creditsLabel =>
-      postCredits < 0 ? 'Unlimited Posts' : '$postCredits Posts';
+      postCredits <= 0 ? 'Unlimited Posts' : '$postCredits Posts';
 
   String get dailyLimitLabel =>
       dailyDownloadLimit <= 0 ? 'Unlimited' : '$dailyDownloadLimit/day';
