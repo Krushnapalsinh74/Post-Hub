@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:video_player/video_player.dart';
 import 'package:panchayat_post/core/constants/app_assets.dart';
 import 'package:panchayat_post/core/widgets/panchayat_bottom_nav.dart';
 import 'package:panchayat_post/core/widgets/responsive_layout.dart';
@@ -71,6 +72,7 @@ class _FestivalDetailScreenState extends State<FestivalDetailScreen> {
   final Map<String, String> _greetingCutoutPhotosByTemplate = {};
   final Map<String, Map<String, dynamic>> _greetingTemplateDetails = {};
   final ValueNotifier<int> _dataRevision = ValueNotifier<int>(0);
+  final ValueNotifier<bool> _videoThumbnailsPaused = ValueNotifier<bool>(false);
   static final Map<String, Map<String, dynamic>> _fullCategoryMemoryCache = {};
   static const String _fullCategoryPrefsPrefix = 'posthub_detail_cat_cache_';
 
@@ -972,23 +974,30 @@ class _FestivalDetailScreenState extends State<FestivalDetailScreen> {
   ) async {
     if (template.isVideo ||
         (_currentFestival.isVideo && !template.isEditable)) {
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => FestivalVideoEditorScreen(
-            title: template.title.isNotEmpty
-                ? template.title
-                : _currentFestival.name,
-            videoUrl: template.imageAsset,
-            festivalId: _currentFestival.id,
-            imageId: template.imageId,
-            user: _currentUser,
-            recommendedFrameId:
-                template.recommendedFrameId ??
-                _currentFestival.recommendedFrameId,
-            exportService: _posterExportService,
+      _videoThumbnailsPaused.value = true;
+      try {
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => FestivalVideoEditorScreen(
+              title: template.title.isNotEmpty
+                  ? template.title
+                  : _currentFestival.name,
+              videoUrl: template.imageAsset,
+              festivalId: _currentFestival.id,
+              imageId: template.imageId,
+              user: _currentUser,
+              recommendedFrameId:
+                  template.recommendedFrameId ??
+                  _currentFestival.recommendedFrameId,
+              exportService: _posterExportService,
+            ),
           ),
-        ),
-      );
+        );
+      } finally {
+        if (mounted) {
+          _videoThumbnailsPaused.value = false;
+        }
+      }
       return;
     }
 
@@ -1278,6 +1287,7 @@ class _FestivalDetailScreenState extends State<FestivalDetailScreen> {
   @override
   void dispose() {
     _dataRevision.dispose();
+    _videoThumbnailsPaused.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -3650,63 +3660,12 @@ class _FestivalDetailScreenState extends State<FestivalDetailScreen> {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  // Full Uncropped Poster Graphic Asset (or Video Placeholder)
+                  // Full Uncropped Poster Graphic Asset (or live Video Thumbnail)
                   if (template.isVideo)
                     Positioned.fill(
-                      child: Container(
-                        decoration: const BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: [
-                              Color(0xFF1E1B4B),
-                              Color(0xFF4C1D95),
-                              Color(0xFF7C3AED),
-                            ],
-                          ),
-                        ),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Container(
-                              width: 48,
-                              height: 48,
-                              decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.2),
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: 0.6),
-                                  width: 1.5,
-                                ),
-                              ),
-                              child: const Icon(
-                                Icons.play_arrow_rounded,
-                                color: Colors.white,
-                                size: 32,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 3,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.45),
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: const Text(
-                                'VIDEO • FRAME ONLY',
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: 0.4,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
+                      child: _FestivalDetailVideoThumbnail(
+                        videoUrl: template.imageAsset,
+                        pausedListenable: _videoThumbnailsPaused,
                       ),
                     )
                   else
@@ -3941,6 +3900,237 @@ class _DetailTemplateSkeletonCardState
               ),
             )
           : null,
+    );
+  }
+}
+
+/// Muted, looping inline video preview used on FestivalDetailScreen poster cards.
+///
+/// Pauses automatically when [pausedListenable] is true (e.g. while the full-screen
+/// [FestivalVideoEditorScreen] is open) so Android hardware decoders are released
+/// and resumes cleanly on return.
+class _FestivalDetailVideoThumbnail extends StatefulWidget {
+  const _FestivalDetailVideoThumbnail({
+    required this.videoUrl,
+    required this.pausedListenable,
+  });
+
+  final String videoUrl;
+  final ValueNotifier<bool> pausedListenable;
+
+  @override
+  State<_FestivalDetailVideoThumbnail> createState() =>
+      _FestivalDetailVideoThumbnailState();
+}
+
+class _FestivalDetailVideoThumbnailState
+    extends State<_FestivalDetailVideoThumbnail> {
+  VideoPlayerController? _controller;
+  bool _initialized = false;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.pausedListenable.addListener(_onPausedChanged);
+    if (!widget.pausedListenable.value) {
+      _initPlayer();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _FestivalDetailVideoThumbnail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.pausedListenable != widget.pausedListenable) {
+      oldWidget.pausedListenable.removeListener(_onPausedChanged);
+      widget.pausedListenable.addListener(_onPausedChanged);
+    }
+    if (oldWidget.videoUrl != widget.videoUrl) {
+      _disposeController();
+      _failed = false;
+      if (!widget.pausedListenable.value) {
+        _initPlayer();
+      }
+    }
+  }
+
+  void _onPausedChanged() {
+    if (!mounted) return;
+    final paused = widget.pausedListenable.value;
+    final ctrl = _controller;
+    if (paused) {
+      // Dispose controller while editor is open so hardware video decoders
+      // are freed on lower-end Android devices; re-init cleanly on return.
+      _disposeController();
+    } else if (ctrl == null) {
+      _failed = false;
+      _initPlayer();
+    } else if (_initialized && !ctrl.value.isPlaying) {
+      ctrl.play();
+    }
+  }
+
+  Future<void> _initPlayer() async {
+    try {
+      final resolved = AppConfigService.instance.resolveMediaUrl(
+        widget.videoUrl,
+      );
+      if (resolved.isEmpty) {
+        if (mounted) setState(() => _failed = true);
+        return;
+      }
+      final uri = Uri.tryParse(Uri.encodeFull(resolved));
+      if (uri == null) {
+        if (mounted) setState(() => _failed = true);
+        return;
+      }
+
+      final ctrl = VideoPlayerController.networkUrl(
+        uri,
+        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+      );
+      await ctrl.initialize();
+      if (!mounted || widget.pausedListenable.value) {
+        await ctrl.dispose();
+        return;
+      }
+      await ctrl.setVolume(0.0);
+      await ctrl.setLooping(true);
+      await ctrl.play();
+      if (!mounted || widget.pausedListenable.value) {
+        await ctrl.dispose();
+        return;
+      }
+      setState(() {
+        _controller = ctrl;
+        _initialized = true;
+        _failed = false;
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() => _failed = true);
+      }
+    }
+  }
+
+  void _disposeController() {
+    final old = _controller;
+    _controller = null;
+    if (_initialized) {
+      _initialized = false;
+      if (mounted) {
+        setState(() {});
+      }
+    }
+    old?.dispose();
+  }
+
+  @override
+  void dispose() {
+    widget.pausedListenable.removeListener(_onPausedChanged);
+    _disposeController();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = _controller;
+    if (_initialized && ctrl != null && ctrl.value.isInitialized) {
+      final size = ctrl.value.size;
+      final w = size.width > 0 ? size.width : 300.0;
+      final h = size.height > 0 ? size.height : 400.0;
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          IgnorePointer(
+            child: FittedBox(
+              fit: BoxFit.cover,
+              clipBehavior: Clip.hardEdge,
+              child: SizedBox(width: w, height: h, child: VideoPlayer(ctrl)),
+            ),
+          ),
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.58),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.play_arrow_rounded,
+                    color: Colors.white,
+                    size: 13,
+                  ),
+                  SizedBox(width: 2),
+                  Text(
+                    'VIDEO',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 9,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0.4,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF1E293B), Color(0xFF0F172A)],
+        ),
+      ),
+      child: Center(
+        child: _failed
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.16),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(
+                      Icons.play_arrow_rounded,
+                      color: Colors.white,
+                      size: 28,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'VIDEO',
+                    style: TextStyle(
+                      color: Colors.white70,
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.5,
+                    ),
+                  ),
+                ],
+              )
+            : const SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2.0,
+                  color: Colors.white70,
+                ),
+              ),
+      ),
     );
   }
 }
